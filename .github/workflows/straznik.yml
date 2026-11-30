@@ -2,7 +2,12 @@ name: Strażnik
 on:
   schedule:
     - cron: "*/10 * * * *"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      proba:
+        description: "Próba alarmu (udaje awarię)"
+        type: boolean
+        default: false
 permissions:
   issues: write
   contents: read
@@ -34,12 +39,14 @@ jobs:
             printf '%s\n' "${zle[@]}"
           }
           wynik=""
+          if [ "${{ inputs.proba || false }}" = "true" ]; then wynik="PRÓBA alarmu — to nie jest prawdziwa awaria"; else
           for i in 1 2 3; do
             wynik=$(sprawdz)
             [ -z "$wynik" ] && break
             echo "próba $i: $wynik"
             [ $i -lt 3 ] && sleep 40
           done
+          fi
           { echo "zle<<KONIEC"; echo "$wynik"; echo "KONIEC"; } >> "$GITHUB_OUTPUT"
           if [ -z "$wynik" ]; then echo "Wszystko działa"; else echo "PROBLEM:"; echo "$wynik"; fi
       - name: Zgłoszenie przy awarii / zamknięcie po naprawie
@@ -49,7 +56,7 @@ jobs:
         with:
           script: |
             const zle = (process.env.ZLE || '').trim();
-            const tytul = 'GibCord nie działa';
+            const tytul = zle.startsWith('PRÓBA') ? 'PRÓBA: GibCord nie działa' : 'GibCord nie działa';
             const { data: otwarte } = await github.rest.issues.listForRepo({ ...context.repo, state: 'open', labels: 'awaria' });
             const czas = new Date().toLocaleString('pl-PL', { timeZone: 'Europe/Warsaw' });
             if (zle) {
