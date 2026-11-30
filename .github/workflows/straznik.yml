@@ -1,0 +1,67 @@
+name: Strażnik
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch: {}
+permissions:
+  issues: write
+  contents: read
+concurrency:
+  group: straznik
+  cancel-in-progress: false
+jobs:
+  sprawdz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Sprawdzenie (3 próby co 40 s)
+        id: test
+        shell: bash
+        run: |
+          set -u
+          sprawdz() {
+            local zle=()
+            local info; info=$(curl -s -m 15 https://gibcord.pl/api/info) || true
+            echo "$info" | jq -e '.version' >/dev/null 2>&1 || zle+=("API (https://gibcord.pl/api/info) nie odpowiada")
+            [ "$(curl -s -o /dev/null -m 15 -w '%{http_code}' https://gibcord.pl/)" = 200 ] || zle+=("strona https://gibcord.pl nie odpowiada")
+            [ "$(curl -s -o /dev/null -m 15 -w '%{http_code}' https://panel.gibcord.pl/)" = 200 ] || zle+=("panel https://panel.gibcord.pl nie odpowiada")
+            echo | timeout 15 openssl s_client -connect gibcord.pl:5349 -servername gibcord.pl 2>/dev/null | grep -q "Verify return code: 0" || zle+=("przekaźnik rozmów (TURN, port 5349) nie odpowiada")
+            local kon; kon=$(echo | timeout 15 openssl s_client -connect gibcord.pl:443 -servername gibcord.pl 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)
+            if [ -n "$kon" ]; then
+              local dni=$(( ( $(date -d "$kon" +%s) - $(date +%s) ) / 86400 ))
+              [ $dni -ge 10 ] || zle+=("certyfikat gibcord.pl wygasa za $dni dni")
+            fi
+            printf '%s\n' "${zle[@]}"
+          }
+          wynik=""
+          for i in 1 2 3; do
+            wynik=$(sprawdz)
+            [ -z "$wynik" ] && break
+            echo "próba $i: $wynik"
+            [ $i -lt 3 ] && sleep 40
+          done
+          { echo "zle<<KONIEC"; echo "$wynik"; echo "KONIEC"; } >> "$GITHUB_OUTPUT"
+          if [ -z "$wynik" ]; then echo "Wszystko działa"; else echo "PROBLEM:"; echo "$wynik"; fi
+      - name: Zgłoszenie przy awarii / zamknięcie po naprawie
+        uses: actions/github-script@v7
+        env:
+          ZLE: ${{ steps.test.outputs.zle }}
+        with:
+          script: |
+            const zle = (process.env.ZLE || '').trim();
+            const tytul = 'GibCord nie działa';
+            const { data: otwarte } = await github.rest.issues.listForRepo({ ...context.repo, state: 'open', labels: 'awaria' });
+            const czas = new Date().toLocaleString('pl-PL', { timeZone: 'Europe/Warsaw' });
+            if (zle) {
+              const tresc = `Strażnik (${czas}) — 3 próby z rzędu:\n\n${zle.split('\n').map(x => '- ' + x).join('\n')}`;
+              if (otwarte.length === 0) {
+                await github.rest.issues.create({ ...context.repo, title: tytul, body: tresc, labels: ['awaria'] });
+              } else if (!otwarte[0].body.includes(zle.split('\n')[0])) {
+                await github.rest.issues.createComment({ ...context.repo, issue_number: otwarte[0].number, body: tresc });
+              }
+            } else {
+              for (const z of otwarte) {
+                await github.rest.issues.createComment({ ...context.repo, issue_number: z.number, body: `✅ ${czas}: wszystko znów działa.` });
+                await github.rest.issues.update({ ...context.repo, issue_number: z.number, state: 'closed' });
+              }
+            }
